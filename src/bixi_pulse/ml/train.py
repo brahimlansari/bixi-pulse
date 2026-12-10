@@ -1,6 +1,7 @@
 """Entraîne le modèle de prévision à 60 minutes et l'enregistre dans MLflow."""
 import argparse
 import os
+import tempfile
 
 import matplotlib
 
@@ -83,6 +84,28 @@ def plot_residuals(df: pd.DataFrame, pred: np.ndarray) -> plt.Figure:
     fig.tight_layout()
     return fig
 
+def log_and_register(model: HistGradientBoostingRegressor, input_example: pd.DataFrame) -> str:
+    """Sauvegarde le modèle dans le run, puis l'inscrit au registre (API compatible Azure ML)."""
+    run = mlflow.active_run()
+    with tempfile.TemporaryDirectory() as tmp:
+        local_path = os.path.join(tmp, "model")
+        mlflow.sklearn.save_model(
+            model, local_path, input_example=input_example, skops_trusted_types=TRUSTED_TYPES
+        )
+        mlflow.log_artifacts(local_path, artifact_path="model")
+
+    client = mlflow.MlflowClient()
+    try:
+        client.create_registered_model(REGISTERED_MODEL)
+    except mlflow.exceptions.MlflowException as error:
+        if error.error_code != "RESOURCE_ALREADY_EXISTS":
+            raise
+    version = client.create_model_version(
+        REGISTERED_MODEL, source=f"{run.info.artifact_uri}/model", run_id=run.info.run_id
+    )
+    return version.version
+
+
 
 def main() -> None:
     args = parse_args()
@@ -115,13 +138,8 @@ def main() -> None:
 
         mlflow.log_figure(plot_error_by_hour(test, test_pred), "error_by_hour.png")
         mlflow.log_figure(plot_residuals(test, test_pred), "residuals.png")
-        mlflow.sklearn.log_model(
-            final_model,
-            name="model",
-            input_example=test[FEATURES].head(5),
-            registered_model_name=REGISTERED_MODEL,
-            skops_trusted_types=TRUSTED_TYPES,
-        )
+        version = log_and_register(final_model, test[FEATURES].head(5))
+        print(f"Modèle {REGISTERED_MODEL} enregistré, version {version}")
 
         for name, value in test_metrics.items():
             print(f"{name:32s} {value:.3f}")
